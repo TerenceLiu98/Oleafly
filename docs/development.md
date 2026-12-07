@@ -491,13 +491,16 @@ installer keeps offering the previous release.
 
 Do the steps in this order:
 
-1. Set `version` in `crates/oleafly-server/Cargo.toml` and merge. Push the tag
-   on the merge commit, such as
+1. Set `version` in `crates/oleafly-server/Cargo.toml` and set both `version`
+   and `appVersion` in `deploy/helm/oleafly-server/Chart.yaml` to the same
+   release, then merge. Push the tag on the merge commit, such as
    `git tag server-v0.1.0 <merge commit> && git push origin server-v0.1.0`.
-   The workflow refuses a tag that doesn't match the crate.
+   The workflow refuses a tag or Chart metadata that doesn't match the crate.
 2. Wait for **Release server**. It pushes
    `ghcr.io/oleafly/oleafly-server:<version>`, checks that anyone can pull it,
-   and creates a draft release here with the installer files.
+   and creates a draft release here with the installer files and packaged
+   `oleafly-server-<version>.tgz` Helm chart. `SHA256SUMS` and the release
+   attestation include the chart.
 3. On the first release, the **Draft release** job stops with "can't be pulled
    without signing in", because new packages on GitHub's registry start
    private. Make the `oleafly-server` package public in the organization's
@@ -508,7 +511,12 @@ Do the steps in this order:
    ```sh
    gh release download server-v0.1.0 --repo Oleafly/Oleafly --dir rel
    sudo OLEAFLY_RELEASE_URL="file://$PWD/rel" sh rel/install.sh
+   helm template oleafly-server rel/oleafly-server-0.1.0.tgz \
+     --set config.publicUrl=https://collab.example.org >/dev/null
    ```
+
+   Use the [chart README](../deploy/helm/oleafly-server/README.md) to test a
+   real installation with a temporary namespace and fake sign-in credentials.
 
 5. Publish the draft with **Set as the latest release** unticked, or run
    `gh release edit server-v<version> --repo Oleafly/Oleafly --draft=false --latest=false`.
@@ -545,11 +553,14 @@ Oleafly/oleafly-server also copies new releases once a day, but GitHub turns
 that schedule off after 60 days without activity in the repository, so don't
 count on it.
 
-Pull requests that change the server or `deploy/server` also run
+Pull requests that change the server, `deploy/server` or `deploy/helm` also run
 `deploy/server/tests/e2e.sh` against the amd64 image the job built. It starts a
 privileged ubuntu:24.04 container that installs Docker with Docker's script,
 then installs, updates and uninstalls the server with the real installer, with
 the release served from a local registry. Caddy uses its own test certificate
-authority, so nothing reaches Let's Encrypt. To run it yourself, use a Linux
-x86-64 machine with Docker that can start privileged containers:
-`sh deploy/server/tests/e2e.sh oleafly-server:ci-amd64`.
+authority, so nothing reaches Let's Encrypt. The same pull-request job runs
+`deploy/helm/tests/kind-test.sh oleafly-server:ci-amd64`, so the Helm lifecycle
+test uses the current image rather than a release that does not exist yet. To
+run the installer test yourself, use a Linux x86-64 machine with Docker that can
+start privileged containers: `sh deploy/server/tests/e2e.sh
+oleafly-server:ci-amd64`.

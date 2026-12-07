@@ -36,6 +36,22 @@ attached files. To publish, re-run the Release workflow from the Actions tab
 for the same tag with **Publish the release** checked. Nothing is public until
 you publish.
 
+## Server releases
+
+Oleafly Server uses `server-vX.Y.Z` tags and `.github/workflows/release-server.yml`
+instead of the desktop release workflow. Set the version in
+`crates/oleafly-server/Cargo.toml` and both `version` and `appVersion` in
+`deploy/helm/oleafly-server/Chart.yaml` to the same value before tagging.
+
+The Server workflow packages `oleafly-server-X.Y.Z.tgz`, includes it in
+`SHA256SUMS` and the release attestation, and attaches it to the same draft as
+the installer and static binaries. Pull requests exercise the chart in kind
+with the image built from that pull request, not an unpublished release image.
+See [Releasing Oleafly Server](development.md#releasing-oleafly-server) for the
+full tagging, draft verification and publishing checklist, and the
+[chart README](../deploy/helm/oleafly-server/README.md) for installation and
+upgrade checks.
+
 ## What version number?
 
 Semantic versioning (`MAJOR.MINOR.PATCH`):

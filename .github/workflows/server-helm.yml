@@ -1,0 +1,55 @@
+name: Server Helm chart
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/helm/**"
+      - ".github/workflows/server-helm.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "deploy/helm/**"
+      - ".github/workflows/server-helm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-helm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Python YAML parser
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
+      - name: Install pinned Helm and validation tools
+        shell: bash
+        run: |
+          sh deploy/helm/tests/install-tools.sh "$RUNNER_TEMP/oleafly-helm-tools"
+          echo "$RUNNER_TEMP/oleafly-helm-tools" >> "$GITHUB_PATH"
+      - name: Lint and test chart rendering
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm lint --strict deploy/helm/oleafly-server -f deploy/helm/oleafly-server/ci/minimal-values.yaml
+          helm lint --strict deploy/helm/oleafly-server -f deploy/helm/oleafly-server/ci/full-values.yaml
+          sh deploy/helm/tests/render-test.sh
+          sh deploy/helm/tests/cleanup-test.sh
+          sh deploy/helm/tests/workflow-test.sh
+      - name: Validate Kubernetes schemas
+        shell: bash
+        run: |
+          set -o pipefail
+          helm template oleafly-server deploy/helm/oleafly-server -f deploy/helm/oleafly-server/ci/minimal-values.yaml | kubeconform -strict -summary -kubernetes-version 1.32.0
+          helm template oleafly-server deploy/helm/oleafly-server -f deploy/helm/oleafly-server/ci/full-values.yaml | kubeconform -strict -summary -kubernetes-version 1.32.0

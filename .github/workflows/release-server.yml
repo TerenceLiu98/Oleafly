@@ -9,6 +9,7 @@ on:
       - "crates/oleafly-server/**"
       - "crates/oleafly-collab-protocol/**"
       - "deploy/server/**"
+      - "deploy/helm/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -65,6 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd deploy/server && shellcheck --shell=sh install.sh tests/*.sh tests/stubs/*)
+          shellcheck --shell=sh deploy/helm/tests/*.sh
           docker run --rm --platform linux/amd64 -v "$PWD/deploy/server:/src:ro" ubuntu:24.04 sh /src/tests/installer-test.sh
           docker run --rm --platform linux/amd64 -v "$PWD/deploy/server:/src:ro" -e INSTALLER_SHELL=bash ubuntu:24.04 sh /src/tests/installer-test.sh
           docker run --rm --platform linux/amd64 -v "$PWD:/repo:ro" ubuntu:24.04 sh /repo/deploy/server/tests/release-workflow-test.sh
@@ -80,10 +82,20 @@ jobs:
         run: |
           set -euo pipefail
           cargo_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' crates/oleafly-server/Cargo.toml)"
+          chart_version="$(awk '$1 == "version:" {gsub(/\"/, "", $2); print $2; exit}' deploy/helm/oleafly-server/Chart.yaml)"
+          chart_app_version="$(awk '$1 == "appVersion:" {gsub(/\"/, "", $2); print $2; exit}' deploy/helm/oleafly-server/Chart.yaml)"
           toolchain="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)"
           docker_rust="$(awk -F= '/^ARG RUST_VERSION=/ { print $2; exit }' "$DOCKERFILE")"
           if [ -z "$cargo_version" ]; then
             echo "::error file=crates/oleafly-server/Cargo.toml::could not read the package version"
+            exit 1
+          fi
+          if [ "$chart_version" != "$cargo_version" ]; then
+            echo "::error file=deploy/helm/oleafly-server/Chart.yaml::Chart.yaml version is '$chart_version' but the server crate says '$cargo_version'. Change them together."
+            exit 1
+          fi
+          if [ "$chart_app_version" != "$cargo_version" ]; then
+            echo "::error file=deploy/helm/oleafly-server/Chart.yaml::Chart.yaml appVersion is '$chart_app_version' but the server crate says '$cargo_version'. Change them together."
             exit 1
           fi
           if [ "$docker_rust" != "$toolchain" ]; then
@@ -164,6 +176,20 @@ jobs:
           set -euo pipefail
           bash deploy/server/smoke-test.sh oleafly-server:ci-amd64
           bash deploy/server/smoke-test.sh oleafly-server:ci-arm64
+
+      - name: Install Helm and Kubernetes test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh deploy/helm/tests/install-tools.sh "$RUNNER_TEMP/oleafly-release-tools"
+          echo "$RUNNER_TEMP/oleafly-release-tools" >> "$GITHUB_PATH"
+
+      - name: Test the current image and Helm chart in kind
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh deploy/helm/tests/kind-test.sh oleafly-server:ci-amd64
 
       # A privileged ubuntu:24.04 machine runs the real installer: it installs
       # Docker with Docker's script, installs this build from a local
@@ -252,6 +278,37 @@ jobs:
             echo "::error file=$source/docker-compose.yml::expected one oleafly-server image line to become ${IMAGE}:${VERSION}, got '${images}'"
             exit 1
           fi
+          chart_source=deploy/helm/oleafly-server
+          chart_stage=dist/chart/oleafly-server
+          if [ ! -s "$chart_source/Chart.yaml" ]; then
+            echo "::error file=deploy/helm/oleafly-server/Chart.yaml::missing or empty"
+            exit 1
+          fi
+          rm -rf dist/chart
+          mkdir -p dist/chart
+          cp -R "$chart_source" "$chart_stage"
+          sed -i -E "s/^version:.*/version: ${VERSION}/;s/^appVersion:.*/appVersion: ${VERSION}/" "$chart_stage/Chart.yaml"
+          sed -i -E "s#^([[:space:]]*repository:[[:space:]]*).*#\1${IMAGE}#" "$chart_stage/values.yaml"
+          packaged_version="$(awk '$1 == "version:" {gsub(/\"/, "", $2); print $2; exit}' "$chart_stage/Chart.yaml")"
+          packaged_app_version="$(awk '$1 == "appVersion:" {gsub(/\"/, "", $2); print $2; exit}' "$chart_stage/Chart.yaml")"
+          packaged_image="$(awk '$1 == "repository:" {print $2; exit}' "$chart_stage/values.yaml")"
+          if [ "$packaged_version" != "$VERSION" ] || [ "$packaged_app_version" != "$VERSION" ]; then
+            echo "::error file=deploy/helm/oleafly-server/Chart.yaml::failed to stamp version and appVersion as ${VERSION}"
+            exit 1
+          fi
+          if [ "$packaged_image" != "$IMAGE" ]; then
+            echo "::error file=deploy/helm/oleafly-server/values.yaml::expected image repository ${IMAGE}, got '${packaged_image}'"
+            exit 1
+          fi
+          if ! helm lint --strict "$chart_stage" -f "$chart_stage/ci/minimal-values.yaml"; then
+            echo "::error file=deploy/helm/oleafly-server::helm lint failed"
+            exit 1
+          fi
+          helm package "$chart_stage" --destination "$out"
+          if [ ! -s "$out/oleafly-server-${VERSION}.tgz" ]; then
+            echo "::error file=deploy/helm/oleafly-server::helm package did not produce oleafly-server-${VERSION}.tgz"
+            exit 1
+          fi
           cp "$source/Caddyfile" "$out/Caddyfile"
           cp "$source/.env.example" "$out/env.example"
           cp "$source/litestream.yml" "$out/litestream.yml"
@@ -265,13 +322,14 @@ jobs:
           rm -rf "$check"
           echo "install.sh: ${stamped}"
           echo "docker-compose.yml: ${images}"
+          echo "Helm chart: $out/oleafly-server-${VERSION}.tgz"
 
       - name: Write SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
           cd dist/release
-          sha256sum -- *.tar.gz install.sh docker-compose.yml Caddyfile env.example litestream.yml > SHA256SUMS
+          sha256sum -- *.tar.gz *.tgz install.sh docker-compose.yml Caddyfile env.example litestream.yml > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload the release archives
@@ -387,6 +445,7 @@ jobs:
         with:
           subject-path: |
             dist/release/*.tar.gz
+            dist/release/*.tgz
             dist/release/install.sh
             dist/release/docker-compose.yml
             dist/release/Caddyfile
@@ -479,6 +538,7 @@ jobs:
               echo '```'
               echo
               echo "The installer and its files are attached: install.sh, docker-compose.yml, Caddyfile, env.example and litestream.yml. So is the server as a single static program for x86-64 and ARM Linux. SHA256SUMS checks every download."
+              echo "The Helm chart is attached as oleafly-server-${VERSION}.tgz."
               echo
               echo "The container image is ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/oleafly-server:$VERSION. Setup steps: https://oleafly.com/docs/collaboration/server/"
             } > "$notes"
@@ -502,7 +562,7 @@ jobs:
           {
             echo "### Release checklist for Oleafly Server ${VERSION}"
             echo
-            echo "1. [x] \`${IMAGE}:${VERSION}\` is pushed, checked on both platforms, and anyone can pull it."
+            echo "1. [x] \`${IMAGE}:${VERSION}\` is pushed, checked on both platforms, and anyone can pull it. The Helm chart is packaged as \`oleafly-server-${VERSION}.tgz\`."
             echo "2. [ ] Try the draft on a fresh Linux machine that has a domain pointing at it:"
             echo
             echo '   ```sh'

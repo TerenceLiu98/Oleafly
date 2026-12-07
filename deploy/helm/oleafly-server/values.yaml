@@ -1,0 +1,65 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/oleafly/oleafly-server
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+secretMounts: []
+
+service:
+  port: 8080
+  annotations: {}
+
+config:
+  publicUrl: ""
+  serverName: Oleafly Server
+  web: false
+  behindProxy: true
+  proxyHops: 1
+  trustedProxies: ""
+  pollHoldSeconds: 25
+  maxProjectMb: 200
+  snapshotMemoryMb: null
+
+extraEnv: []
+
+persistence:
+  size: 10Gi
+  storageClassName: ""
+  existingClaim: ""
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+
+resources: {}
+
+terminationGracePeriodSeconds: 30
+
+probes:
+  startup:
+    periodSeconds: 2
+    timeoutSeconds: 5
+    failureThreshold: 150
+  readiness:
+    periodSeconds: 15
+    timeoutSeconds: 10
+    failureThreshold: 3
+  liveness:
+    periodSeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,0 +1,60 @@
+image:
+  repository: ghcr.io/oleafly/oleafly-server
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: private-registry
+
+config:
+  publicUrl: https://collab.example.test
+  serverName: Full Render Test Lab
+  web: true
+  behindProxy: true
+  trustedProxies: 10.0.0.0/8,192.168.0.0/16
+  pollHoldSeconds: 25
+  maxProjectMb: 200
+  snapshotMemoryMb: 768
+
+extraEnv:
+  - name: OLEAFLY_GITHUB_CLIENT_ID
+    value: smoke-client-id
+  - name: OLEAFLY_GITHUB_CLIENT_SECRET_FILE
+    value: /run/secrets/auth/github-client-secret
+
+secretMounts:
+  - name: auth
+    secretName: fake-auth
+
+persistence:
+  size: 1Gi
+  storageClassName: custom.csi.example/storage
+  annotations:
+    example.com/retention: team-owned
+
+ingress:
+  enabled: true
+  className: arbitrary-controller
+  annotations:
+    example.com/transport: websocket
+    example.com/custom: preserved
+  hosts:
+    - host: collab.example.test
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: arbitrary-tls
+      hosts:
+        - collab.example.test
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+terminationGracePeriodSeconds: 45

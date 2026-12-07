@@ -1,0 +1,142 @@
+{{- $publicUrl := required "config.publicUrl is required" .Values.config.publicUrl -}}
+{{- include "oleafly-server.validate" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "oleafly-server.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oleafly-server.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "oleafly-server.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "oleafly-server.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: oleafly-server
+          image: {{ include "oleafly-server.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: OLEAFLY_PUBLIC_URL
+              value: {{ $publicUrl | quote }}
+            - name: OLEAFLY_BIND
+              value: "0.0.0.0:8080"
+            - name: OLEAFLY_DATA_DIR
+              value: /data
+            - name: OLEAFLY_SERVER_NAME
+              value: {{ .Values.config.serverName | quote }}
+            - name: OLEAFLY_WEB
+              value: {{ .Values.config.web | quote }}
+            - name: OLEAFLY_BEHIND_PROXY
+              value: {{ .Values.config.behindProxy | quote }}
+            {{- if .Values.config.behindProxy }}
+            {{- if .Values.config.trustedProxies }}
+            - name: OLEAFLY_TRUSTED_PROXIES
+              value: {{ .Values.config.trustedProxies | quote }}
+            {{- else }}
+            - name: OLEAFLY_PROXY_HOPS
+              value: {{ .Values.config.proxyHops | quote }}
+            {{- end }}
+            {{- end }}
+            - name: OLEAFLY_POLL_HOLD_SECONDS
+              value: {{ .Values.config.pollHoldSeconds | quote }}
+            - name: OLEAFLY_MAX_PROJECT_MB
+              value: {{ .Values.config.maxProjectMb | quote }}
+            {{- if .Values.config.snapshotMemoryMb }}
+            - name: OLEAFLY_SNAPSHOT_MEMORY_MB
+              value: {{ .Values.config.snapshotMemoryMb | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- range .Values.secretMounts }}
+            - name: {{ .name }}
+              mountPath: /run/secrets/{{ .name }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "oleafly-server.dataClaimName" . | quote }}
+        {{- range .Values.secretMounts }}
+        - name: {{ .name }}
+          secret:
+            secretName: {{ .secretName | quote }}
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

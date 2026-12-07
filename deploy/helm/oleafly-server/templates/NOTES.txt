@@ -1,0 +1,14 @@
+Oleafly Server is deployed as a single instance.
+
+Public URL: {{ required "config.publicUrl is required" .Values.config.publicUrl }}
+
+Wait until the server can write its database and data directory:
+  kubectl --namespace {{ .Release.Namespace }} rollout status deployment/{{ include "oleafly-server.fullname" . }}
+
+Until the first administrator finishes setup, get the newest one-time setup code from the latest server start:
+  kubectl --namespace {{ .Release.Namespace }} logs deployment/{{ include "oleafly-server.fullname" . }} | grep 'Setup code:' | tail -n 1
+
+The data PVC is retained by default, including when this Helm release is uninstalled. Reinstalling with the same release name reuses:
+  {{ include "oleafly-server.dataClaimName" . }}
+
+Back up /data before every upgrade. A Helm rollback does not roll back SQLite migrations; restore the matching data backup before starting an older image.

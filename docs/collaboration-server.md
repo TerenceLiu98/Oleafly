@@ -44,6 +44,7 @@ Then pick how to run it:
 | --- | --- |
 | [One command](#install-with-one-command) | A Linux machine of your own with a public address. The installer asks a few questions and sets up Docker Compose for you. |
 | [Docker Compose](#docker-compose) | Any machine with Docker. Caddy gets the HTTPS certificate for you. |
+| [Helm](#helm-kubernetes) | A Kubernetes cluster with persistent storage. Renders standard Ingress and StorageClass fields without choosing an implementation. |
 | [Coolify](#coolify) | You already run a Coolify server. |
 | [Render](#render) or [Railway](#railway) | You'd rather pay a hosting service than look after a machine. |
 | [Linux without Docker](#linux-without-docker) | A university virtual machine where you can't use Docker. |
@@ -275,6 +276,82 @@ secrets:
 ```
 
 Run `docker compose up -d` again.
+
+## Helm (Kubernetes)
+
+The Helm chart runs one Oleafly Server with a persistent `/data` volume. It renders standard Ingress and StorageClass fields without selecting or restricting an implementation. You can also disable the chart's Ingress and supply your own Gateway or reverse proxy.
+
+The Deployment is deliberately fixed at one replica and uses `Recreate`, because SQLite and live collaboration rooms must not have two server processes writing the same data. Upgrades have a short interruption while clients reconnect. Do not scale the Deployment or point it at a shared RWX volume.
+
+### Install
+
+1. Create a namespace and an existing Secret for your sign-in provider. For GitHub, save the client secret in a local file and run:
+
+   ```sh
+   kubectl create namespace oleafly
+   kubectl -n oleafly create secret generic oleafly-auth \
+     --from-file=github-client-secret=./github-client-secret
+   ```
+
+   Register the callback `https://collab.example.org/auth/callback/github` in your OAuth app. For OIDC, use the provider variables and callback described in [OpenID Connect](#openid-connect).
+
+2. Write `values.yaml`:
+
+   ```yaml
+   config:
+     publicUrl: https://collab.example.org
+     serverName: Example Lab
+     behindProxy: true
+     trustedProxies: 10.0.0.0/8,192.168.0.0/16
+
+   extraEnv:
+     - name: OLEAFLY_GITHUB_CLIENT_ID
+       value: your-client-id
+     - name: OLEAFLY_GITHUB_CLIENT_SECRET_FILE
+       value: /run/secrets/auth/github-client-secret
+
+   secretMounts:
+     - name: auth
+       secretName: oleafly-auth
+
+   persistence:
+     size: 20Gi
+     # Empty uses the cluster default. Any other name is passed through unchanged.
+     storageClassName: ""
+
+   ingress:
+     enabled: false
+   ```
+
+   The example leaves Ingress disabled so you can choose the routing setup. To use the chart's standard Ingress resource, set `ingress.enabled: true` and provide `className`, `hosts`, optional `tls`, and any annotations your controller needs. No controller-specific annotations are enabled by default. To use an existing RWO PVC instead, set `persistence.existingClaim` and the chart will not create one.
+
+3. Install from the repository, or replace the chart path with `oleafly-server-<version>.tgz` from a Server release that includes the chart:
+
+   ```sh
+   helm install oleafly-server ./deploy/helm/oleafly-server \
+     --namespace oleafly --values values.yaml
+   kubectl -n oleafly rollout status deployment/oleafly-server
+   ```
+
+   The default image tag is the chart's appVersion. Use an exact release tag or `image.digest` in production; do not follow `latest` or the moving minor tag.
+
+4. Check `/readyz`, then [become the first admin](#become-the-first-admin). The setup code is in the newest server log:
+
+   ```sh
+   kubectl -n oleafly logs deployment/oleafly-server | grep 'Setup code:' | tail -n 1
+   ```
+
+The proxy requirements in [Behind a reverse proxy](#behind-a-reverse-proxy) apply unchanged: pass `/ws` and `/web/ws` with HTTP/1.1, preserve `Authorization` and `Origin`, allow the configured upload size, and keep WebSocket and long-poll timeouts above the server's intervals. Set `OLEAFLY_BEHIND_PROXY` through `config.behindProxy`, and prefer `config.trustedProxies` with the actual proxy CIDRs. If clients connect without a proxy, set `config.behindProxy: false`.
+
+The chart mounts existing Secrets read-only under `/run/secrets/`, which works with the server's `_FILE` settings. It does not put credentials in generated Secrets or Helm notes. The server reads secret files at startup; after rotating credentials, run `kubectl -n oleafly rollout restart deployment/oleafly-server` and wait for readiness. See the [chart README](https://github.com/Oleafly/Oleafly/blob/main/deploy/helm/oleafly-server/README.md) for OIDC, S3, resource limits, all storage forms, and optional ingress-nginx annotations.
+
+### Kubernetes storage and upgrades
+
+S3 still does not replace the data PVC: SQLite always remains in `/data`. Back up the whole data directory with filesystem blobs, or the database plus a consistent bucket copy with S3. See [Backups](#backups).
+
+Before `helm upgrade`, make the same backup and pin the new image version or digest. The server migrates its database at startup. **Helm rollback does not undo those migrations.** Restore the matching data before starting an older image; never roll back only the manifest.
+
+`helm uninstall` retains the data PVC through `helm.sh/resource-policy: keep`, and a same-name reinstall can reuse it. Deleting the PVC and handling its PV reclaim policy are separate, explicit data-deletion operations.
 
 ## Coolify
 
@@ -973,7 +1050,7 @@ For browsers, the server opens the project itself. It reads the project into mem
 
 What a full backup needs depends on where files are stored. With files on disk (`OLEAFLY_BLOB_STORE=fs`, the default), the database, files and project snapshots are all in the data folder, so back up the whole folder as shown below. With files in a bucket, the data folder holds the database and the bucket holds files and project snapshots. A copy of the database plus the bucket is a full backup. Turn on versioning for the bucket so an object deleted by mistake can be brought back.
 
-Back up regularly and keep the copies private, since they hold every project. Your settings, such as `.env`, aren't in the data folder, so keep a copy of them as well.
+Back up regularly and keep the copies private, since they hold every project. Your settings, such as `.env`, aren't in the data folder, so keep a copy of them as well. With Helm, back up the data PVC and keep your values and external Secret definitions too; `helm uninstall` deliberately keeps the PVC, but that is not a backup.
 
 With Docker Compose, the server stops for a few seconds while you copy the volume. Oleafly reconnects by itself. The commands below run in the folder with `docker-compose.yml`, which is `/opt/oleafly-server` if you used the installer.
 
@@ -1116,6 +1193,7 @@ The version with reviewers, chat and browser access adds four steps to the datab
 
 - One-command install: run `curl -fsSL https://oleafly.com/server/install.sh | sudo sh -s update`. The installer downloads the new release's images before it changes anything. When the version changes, it keeps the old `docker-compose.yml`, `Caddyfile`, `litestream.yml` and `install.sh` as `.previous` files, then stops the server and copies the data volume to `/opt/oleafly-server/backups`. It keeps the three newest copies. The new files go into a folder next to them first and replace the old ones only once all of them are written, so a full disk can't leave half of a release. If that fails, the installer starts the old version again and says to run it once there is space. If the new version doesn't start, the installer prints the commands that put the previous version and its data back. The copy of the installer in `/opt/oleafly-server` only installs its own release again, so it stops and says so when a newer release is out.
 - Docker Compose: download the new release's `docker-compose.yml` and `SHA256SUMS` as in [Docker Compose](#docker-compose), check them, then run `docker compose pull && docker compose up -d`. If you build from source, run `git pull` in the `Oleafly` folder and repeat the build command.
+- Helm: back up the PVC and external configuration, set the exact new image tag or digest, then run `helm upgrade` and wait for `/readyz`. See [Helm (Kubernetes)](#helm-kubernetes). To go back, restore the matching data as well as the old chart values; `helm rollback` alone is not enough.
 - Coolify: select **Redeploy**. With the published image, that pulls the newest release under the image's tag.
 - Render: open the service and start a manual deploy, which pulls the image again.
 - Railway: deploy the service again from its menu. For images on GitHub's registry, Railway can also update the image by itself.

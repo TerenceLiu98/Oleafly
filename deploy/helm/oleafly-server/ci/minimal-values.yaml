@@ -1,0 +1,3 @@
+config:
+  publicUrl: https://collab.example.test
+  serverName: Render Test Lab

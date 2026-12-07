@@ -9,9 +9,15 @@ failed=0
 failures=
 status=
 
-if ! python3 -c 'import yaml' 2>/dev/null || ! docker compose version >/dev/null 2>&1 || ! command -v file >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+if ! python3 -c 'import yaml' 2>/dev/null || ! docker compose version >/dev/null 2>&1 || ! command -v file >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
 	apt-get update -qq >/dev/null
-	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-yaml docker-compose-v2 file jq >/dev/null 2>&1
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-yaml docker-compose-v2 file jq curl ca-certificates >/dev/null 2>&1
+fi
+
+if ! command -v helm >/dev/null 2>&1; then
+	sh "$repo/deploy/helm/tests/install-tools.sh" "$work/release-tools"
+	PATH="$work/release-tools:$PATH"
+	export PATH
 fi
 
 extract() {
@@ -79,8 +85,9 @@ extract "Write the release checklist" "$blocks/checklist.sh" || {
 workspace() {
 	ws=$work/ws
 	rm -rf "$ws"
-	mkdir -p "$ws/deploy" "$ws/stubs" "$ws/crates/oleafly-server"
+	mkdir -p "$ws/deploy" "$ws/deploy/helm" "$ws/stubs" "$ws/crates/oleafly-server"
 	cp -R "$repo/deploy/server" "$ws/deploy/server"
+	cp -R "$repo/deploy/helm/oleafly-server" "$ws/deploy/helm/oleafly-server"
 	cp "$repo/LICENSE" "$ws/LICENSE"
 	cp "$repo/rust-toolchain.toml" "$ws/rust-toolchain.toml"
 	cp "$repo/crates/oleafly-server/Cargo.toml" "$repo/crates/oleafly-server/Dockerfile" "$ws/crates/oleafly-server/"
@@ -152,7 +159,7 @@ emit() {
 	mkdir -p "$1"
 	cp "$ws/dist/release/install.sh" "$ws/dist/release/docker-compose.yml" "$ws/dist/release/Caddyfile" \
 		"$ws/dist/release/env.example" "$ws/dist/release/litestream.yml" "$ws/dist/release/SHA256SUMS" "$1/"
-	cp "$ws/dist/release/"*.tar.gz "$1/"
+	cp "$ws/dist/release/"*.tar.gz "$ws/dist/release/"*.tgz "$1/"
 	echo "release $2 with $3 written to $1"
 	rm -rf "$work"
 	exit 0
@@ -170,6 +177,11 @@ expect "the installer is stamped once" [ "$(grep -cx 'installer_version=0.1.0' "
 expect "no unstamped line is left" [ "$(grep -c 'installer_version=unreleased' "$ws/dist/release/install.sh")" = 0 ]
 expect "the installer is otherwise the same" sh -c "diff '$ws/deploy/server/install.sh' '$ws/dist/release/install.sh' | grep -c '^[<>]' | grep -qx 2"
 expect "the compose image is the release" [ "$(image_line)" = ghcr.io/oleafly/oleafly-server:0.1.0 ]
+expect "the Helm chart is packaged" [ -f "$ws/dist/release/oleafly-server-0.1.0.tgz" ]
+expect "the Helm chart appVersion is the release" [ "$(helm show chart "$ws/dist/release/oleafly-server-0.1.0.tgz" | awk '$1 == "appVersion:" {print $2; exit}')" = 0.1.0 ]
+expect "the Helm chart version is the release" [ "$(helm show chart "$ws/dist/release/oleafly-server-0.1.0.tgz" | awk '$1 == "version:" {print $2; exit}')" = 0.1.0 ]
+expect "the Helm image repository is the release repository" [ "$(helm show values "$ws/dist/release/oleafly-server-0.1.0.tgz" | awk '$1 == "repository:" {print $2; exit}')" = ghcr.io/oleafly/oleafly-server ]
+expect "the packaged Helm chart renders the release image" sh -c "helm template oleafly-server '$ws/dist/release/oleafly-server-0.1.0.tgz' --set config.publicUrl=https://collab.example.test | grep -q 'image: \"ghcr.io/oleafly/oleafly-server:0.1.0\"'"
 # Dependabot moves Caddy's tag, so read it from the repository's file.
 caddy_pin=$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(caddy:[^[:space:]]*\).*$/\1/p' "$ws/deploy/server/docker-compose.yml" | head -n 1)
 expect "the repository's compose file names a Caddy image" [ -n "$caddy_pin" ]
@@ -181,10 +193,12 @@ expect "litestream.yml is copied" cmp -s "$ws/deploy/server/litestream.yml" "$ws
 expect "the installer is executable" [ "$(stat -c %a "$ws/dist/release/install.sh")" = 755 ]
 expect "the other files are 644" [ "$(stat -c %a "$ws/dist/release/env.example")" = 644 ]
 expect "the summary names both" out_has 'docker-compose.yml: ghcr.io/oleafly/oleafly-server:0.1.0'
+expect "the summary names the Helm chart" out_has 'oleafly-server-0.1.0.tgz'
 run_block sums.sh
 expect "SHA256SUMS is written" [ "$status" = 0 ]
-expect "SHA256SUMS has seven lines" [ "$(wc -l <"$ws/dist/release/SHA256SUMS")" = 7 ]
+expect "SHA256SUMS has eight lines" [ "$(wc -l <"$ws/dist/release/SHA256SUMS")" = 8 ]
 expect "SHA256SUMS lists env.example" grep -q ' env.example$' "$ws/dist/release/SHA256SUMS"
+expect "SHA256SUMS lists the Helm chart" grep -q ' oleafly-server-0.1.0.tgz$' "$ws/dist/release/SHA256SUMS"
 expect "SHA256SUMS checks out" sh -c "cd '$ws/dist/release' && sha256sum -c SHA256SUMS >/dev/null"
 finish
 
@@ -193,6 +207,8 @@ run_block stamp.sh VERSION=0.2.0-rc.1 IMAGE=ghcr.io/somefork/oleafly-server
 expect "exit 0, got $status" [ "$status" = 0 ]
 expect "the fork's image is used" [ "$(image_line)" = ghcr.io/somefork/oleafly-server:0.2.0-rc.1 ]
 expect "the installer carries the prerelease" grep -qx 'installer_version=0.2.0-rc.1' "$ws/dist/release/install.sh"
+expect "the fork's Helm repository is used" [ "$(helm show values "$ws/dist/release/oleafly-server-0.2.0-rc.1.tgz" | awk '$1 == "repository:" {print $2; exit}')" = ghcr.io/somefork/oleafly-server ]
+expect "the fork's Helm appVersion is used" [ "$(helm show chart "$ws/dist/release/oleafly-server-0.2.0-rc.1.tgz" | awk '$1 == "appVersion:" {print $2; exit}')" = 0.2.0-rc.1 ]
 finish
 
 begin "stamps an image line with odd spacing, trailing spaces and a digest"
@@ -207,6 +223,20 @@ rm "$ws/deploy/server/install.sh"
 run_block stamp.sh VERSION=0.1.0 IMAGE=ghcr.io/oleafly/oleafly-server
 expect "a failure, got $status" [ "$status" != 0 ]
 expect "the file is named" out_has '::error file=deploy/server/install.sh::missing or empty'
+finish
+
+begin "refuses a missing Helm chart"
+rm -rf "$ws/deploy/helm/oleafly-server"
+run_block stamp.sh VERSION=0.1.0 IMAGE=ghcr.io/oleafly/oleafly-server
+expect "a failure, got $status" [ "$status" != 0 ]
+expect "the chart directory is named" out_has '::error file=deploy/helm/oleafly-server/Chart.yaml::missing or empty'
+finish
+
+begin "refuses a Helm chart that does not lint"
+printf '\n{{ invalid template\n' >>"$ws/deploy/helm/oleafly-server/templates/deployment.yaml"
+run_block stamp.sh VERSION=0.1.0 IMAGE=ghcr.io/oleafly/oleafly-server
+expect "a failure, got $status" [ "$status" != 0 ]
+expect "the chart lint failure is shown" out_has '::error file=deploy/helm/oleafly-server::helm lint failed'
 finish
 
 begin "refuses an empty .env.example"
@@ -306,7 +336,7 @@ EOF
 begin "the draft release gets notes with the install command and every file"
 gh_stub
 mkdir -p "$ws/archives"
-for file in install.sh docker-compose.yml Caddyfile env.example litestream.yml SHA256SUMS oleafly-server-0.1.0-x86_64-unknown-linux-musl.tar.gz; do
+for file in install.sh docker-compose.yml Caddyfile env.example litestream.yml SHA256SUMS oleafly-server-0.1.0-x86_64-unknown-linux-musl.tar.gz oleafly-server-0.1.0.tgz; do
 	echo "$file" >"$ws/archives/$file"
 done
 run_block draft.sh GH_LOG="$ws/gh/log" GH_STATE="$ws/gh" GH_TOKEN=token TAG=server-v0.1.0 VERSION=0.1.0 GITHUB_REPOSITORY=Oleafly/Oleafly GITHUB_REPOSITORY_OWNER=Oleafly
@@ -315,8 +345,9 @@ expect "a draft is created" grep -q 'gh release create server-v0.1.0 --repo Olea
 expect "the draft is created without --latest" sh -c "! grep -q -- '--latest' '$ws/gh/log'"
 expect "the notes have the install command" grep -qxF 'curl -fsSL https://oleafly.com/server/install.sh | sudo sh' "$ws/gh/notes"
 expect "the notes name the image in lower case" grep -qF 'ghcr.io/oleafly/oleafly-server:0.1.0' "$ws/gh/notes"
+expect "the notes name the Helm chart" grep -qF 'oleafly-server-0.1.0.tgz' "$ws/gh/notes"
 expect "the notes avoid semicolons" sh -c "! grep -q ';' '$ws/gh/notes'"
-expect "every file is uploaded" [ "$(sort "$ws/gh/uploaded" | paste -sd ' ' -)" = 'Caddyfile SHA256SUMS docker-compose.yml env.example install.sh litestream.yml oleafly-server-0.1.0-x86_64-unknown-linux-musl.tar.gz' ]
+expect "every file is uploaded" [ "$(sort "$ws/gh/uploaded" | paste -sd ' ' -)" = 'Caddyfile SHA256SUMS docker-compose.yml env.example install.sh litestream.yml oleafly-server-0.1.0-x86_64-unknown-linux-musl.tar.gz oleafly-server-0.1.0.tgz' ]
 : >"$ws/gh/log"
 : >"$ws/gh/uploaded"
 run_block draft.sh GH_LOG="$ws/gh/log" GH_STATE="$ws/gh" GH_TOKEN=token TAG=server-v0.1.0 VERSION=0.1.0 GITHUB_REPOSITORY=Oleafly/Oleafly GITHUB_REPOSITORY_OWNER=Oleafly
@@ -339,7 +370,7 @@ expect "this test runs too" grep -q 'docker run --rm --platform linux/amd64 .* u
 expect "the end-to-end cleanup test runs too" grep -q 'docker run --rm --platform linux/amd64 .* ubuntu:24.04 sh /src/tests/e2e-cleanup-test.sh' "$blocks/test.sh"
 finish
 
-begin "pull requests run the installer end to end against the image they built"
+begin "pull requests run the installer and Helm kind test against the image they built"
 python3 - "$workflow" >"$work/out" 2>&1 <<'EOF'
 import sys
 import yaml
@@ -357,6 +388,19 @@ else:
         problems.append("the end-to-end step doesn't test the amd64 image the job built")
     if names.index("Run the installer end to end") < names.index("Build the amd64 image"):
         problems.append("the end-to-end step runs before the amd64 image is built")
+kind_name = "Test the current image and Helm chart in kind"
+if kind_name not in names:
+    problems.append("the build job has no Helm kind step")
+else:
+    step = steps[names.index(kind_name)]
+    if step.get("if") != "github.event_name == 'pull_request'":
+        problems.append("the Helm kind step doesn't run on pull requests only")
+    if "deploy/helm/tests/kind-test.sh oleafly-server:ci-amd64" not in step.get("run", ""):
+        problems.append("the Helm kind step doesn't test the amd64 image the job built")
+    if names.index(kind_name) < names.index("Build the amd64 image"):
+        problems.append("the Helm kind step runs before the amd64 image is built")
+    if names.index(kind_name) < names.index("Install Helm and Kubernetes test tools"):
+        problems.append("the Helm kind step runs before its tools are installed")
 for problem in problems:
     print(problem)
 sys.exit(1 if problems else 0)
@@ -391,6 +435,9 @@ for name, job in jobs.items():
 for name in ("publish", "draft"):
     if "publish == 'true'" not in str(jobs[name].get("if", "")):
         problems.append(f"{name} isn't limited to server tags and manual runs")
+attest_steps = [step for step in jobs["publish"]["steps"] if step.get("name") == "Attest the release archives"]
+if len(attest_steps) != 1 or "dist/release/*.tgz" not in str((attest_steps[0].get("with") or {}).get("subject-path", "")):
+    problems.append("release archive attestation doesn't include the Helm chart")
 for problem in problems:
     print(problem)
 sys.exit(1 if problems else 0)
@@ -420,6 +467,21 @@ rm -f "$ws/output"
 run_block version.sh EVENT=push REF=server-v9.9.9 OWNER=Oleafly DOCKERFILE=crates/oleafly-server/Dockerfile GITHUB_OUTPUT="$ws/output"
 expect "a tag that doesn't match the crate fails" [ "$status" != 0 ]
 expect "the mismatch is named" out_has 'the tag server-v9.9.9 says 9.9.9'
+finish
+
+begin "rejects a Helm chart version that drifts from the server"
+sed -i 's/^version = ".*"/version = "0.1.0"/' "$ws/crates/oleafly-server/Cargo.toml"
+sed -i 's/^version:.*/version: 0.1.0/;s/^appVersion:.*/appVersion: 0.1.0/' "$ws/deploy/helm/oleafly-server/Chart.yaml"
+run_block version.sh EVENT=push REF=server-v0.1.0 OWNER=Oleafly DOCKERFILE=crates/oleafly-server/Dockerfile GITHUB_OUTPUT="$ws/output"
+expect "matching versions pass, got $status" [ "$status" = 0 ]
+sed -i 's/^appVersion:.*/appVersion: 0.1.1/' "$ws/deploy/helm/oleafly-server/Chart.yaml"
+run_block version.sh EVENT=push REF=server-v0.1.0 OWNER=Oleafly DOCKERFILE=crates/oleafly-server/Dockerfile GITHUB_OUTPUT="$ws/output"
+expect "an appVersion mismatch fails, got $status" [ "$status" != 0 ]
+expect "the Helm appVersion mismatch is named" out_has 'Chart.yaml appVersion'
+sed -i 's/^appVersion:.*/appVersion: 0.1.0/;s/^version:.*/version: 0.1.1/' "$ws/deploy/helm/oleafly-server/Chart.yaml"
+run_block version.sh EVENT=push REF=server-v0.1.0 OWNER=Oleafly DOCKERFILE=crates/oleafly-server/Dockerfile GITHUB_OUTPUT="$ws/output"
+expect "a chart version mismatch fails, got $status" [ "$status" != 0 ]
+expect "the Helm chart version mismatch is named" out_has 'Chart.yaml version'
 finish
 
 docker_stub() {
